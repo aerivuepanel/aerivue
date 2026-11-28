@@ -750,11 +750,26 @@ class SMMBot:
                 return await send_new(plain=True)
 
     async def post_to_channel(self, context, text):
-        """Best-effort announcement post — never breaks the user-facing flow."""
+        """Publish an order announcement as the bot and return its public post URL."""
         try:
-            await context.bot.send_message(chat_id=CHANNEL_ID, text=text, parse_mode=ParseMode.HTML)
+            message = await context.bot.send_message(
+                chat_id=CHANNEL_ID,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+            chat = message.chat
+            username = getattr(chat, "username", None)
+            if username:
+                return f"https://t.me/{username}/{message.message_id}"
+            # Private channel post links use /c/<channel-id-without -100>/<message-id>.
+            raw_id = str(chat.id)
+            if raw_id.startswith("-100"):
+                return f"https://t.me/c/{raw_id[4:]}/{message.message_id}"
+            return None
         except Exception as e:
-            logger.error(f"Could not post to channel {CHANNEL_ID} (is the bot an admin there?): {e}")
+            logger.error("Could not post to channel %s (check bot admin permissions): %s", CHANNEL_ID, e)
+            return None
 
     def menu_kb(self):
         return InlineKeyboardMarkup(grid([btn("Main Menu", "menu", emoji="🔑")], cols=1))
@@ -2304,24 +2319,32 @@ Select a category:"""
 
         if result and 'order' in result:
             new_balance = await self.store.get_balance(user.id)
-            text = f"""{pe('✅')} <b>Order Placed!</b>
+            safe_target = html.escape(pending['link'], quote=True)
+            safe_name = html.escape(str(user.first_name or 'User'))
+            username_label = f"@{html.escape(user.username)}" if user.username else "—"
+            text = f"""{pe('✅')} <b>Order Placed Successfully</b>
 
-{pe('🆔')} Order ID: <code>{result['order']}</code>
-{pe('📌')} Service: {pending['service_id']} ({pending['category']})
-{pe('📊')} Quantity: {pending['quantity']}
-{pe('💰')} Charged: ₹{cost:.2f}
-{pe('💰')} Balance left: ₹{new_balance:.2f}"""
+<b>Order ID</b>  <code>{result['order']}</code>
+<b>Service</b>  {html.escape(str(pending.get('service_name') or pending['service_id']))}
+<b>Target</b>  <a href="{safe_target}">Open link</a>
+<b>Quantity</b>  {pending['quantity']}
+<b>Amount</b>  ₹{cost:.2f}
+<b>Balance</b>  ₹{new_balance:.2f}"""
 
-            await self.post_to_channel(
+            channel_post_url = await self.post_to_channel(
                 context,
-                f"""{pe('📦')} <b>New Order!</b>
+                f"""📦 <b>New Order</b>
 
-{pe('👤')} <b>User:</b> {user.first_name} (@{user.username or ''})
-{pe('🆔')} <b>Order ID:</b> <code>{result['order']}</code>
-{pe('📌')} <b>Service:</b> {pending['category']} — #{pending['service_id']}
-{pe('🔗')} <b>Link:</b> <a href="{html.escape(pending['link'], quote=True)}">{html.escape(pending['link'])}</a>
-{pe('📊')} <b>Quantity:</b> {pending['quantity']}
-{pe('💰')} <b>Amount:</b> ₹{cost:.2f}""")
+👤 <b>User:</b> {safe_name} ({username_label})
+🆔 <b>Order ID:</b> <code>{result['order']}</code>
+📌 <b>Service:</b> {html.escape(str(pending.get('service_name') or pending['service_id']))} — #{html.escape(str(pending['service_id']))}
+🔗 <b>Link:</b> <a href="{safe_target}">{safe_target}</a>
+📊 <b>Quantity:</b> {pending['quantity']}
+💰 <b>Amount:</b> ₹{cost:.2f}""")
+            if channel_post_url:
+                text += f"\n\n<a href=\"{html.escape(channel_post_url, quote=True)}\">View channel post</a>"
+            else:
+                text += "\n\n<i>Channel announcement could not be published. Please contact support if needed.</i>"
         else:
             # API failed after we deducted -> refund
             await self.store.add_balance(user.id, cost)
@@ -2616,15 +2639,25 @@ Select a category:"""
             context.user_data['order_confirm'] = {
                 'service_id': service.get('service'), 'link': link,
                 'quantity': quantity, 'cost': cost, 'category': category,
+                'service_name': service.get('name', str(service.get('service'))),
             }
 
-            text = f"""{pe('📌')} <b>Confirm Order</b>
+            safe_confirm_link = html.escape(link or '', quote=True)
+            safe_service_name = html.escape(str(service.get('name', 'Unknown')))
+            text = f"""<b>Review your order</b>
 
-{pe('📌')} Category: {category}
-{pe('🆔')} Service ID: {service.get('service')}
-{pe('📊')} Quantity: {quantity}
-{pe('💰')} Cost: ₹{cost:.2f}
-{pe('💰')} Your Balance: ₹{balance:.2f} → ₹{balance - cost:.2f}{discount_line}"""
+<b>Service</b>
+{safe_service_name}
+<code>#{html.escape(str(service.get('service')))}</code>
+
+<b>Target URL</b>
+<a href="{safe_confirm_link}">{safe_confirm_link}</a>
+
+<b>Quantity</b>  {quantity}
+<b>Total</b>  ₹{cost:.2f}
+<b>Wallet</b>  ₹{balance:.2f} → ₹{balance - cost:.2f}{discount_line}
+
+<i>Please check the service and target URL before confirming.</i>"""
             keyboard = InlineKeyboardMarkup(grid([
                 btn("Confirm", "ordconfirm", emoji="✅", style="success"),
                 btn("Cancel", "ordcancel", emoji="🛡️", style="danger"),
