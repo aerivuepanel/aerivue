@@ -12,7 +12,7 @@ import ipaddress
 from urllib.parse import urlsplit
 import logging
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 
 import requests
@@ -163,20 +163,46 @@ def process_razorpay_webhook(payload: dict):
 
 
 class _HealthHandler(BaseHTTPRequestHandler):
-    """Health endpoint + Razorpay webhook endpoint on the same public port."""
+    """Concurrent health endpoints and Razorpay webhook on Render's public port."""
+    protocol_version = "HTTP/1.1"
+
+    def _send_health_response(self, include_body=True):
+        body = b"OK - RoseQueryBot is running"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if include_body:
+            self.wfile.write(body)
+
     def do_GET(self):
-        if self.path != "/":
-            self.send_response(404)
+        path = self.path.split("?", 1)[0].rstrip("/") or "/"
+        if path in ("/", "/health", "/healthz"):
+            self._send_health_response()
+            return
+        if path == "/robots.txt":
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
         self.end_headers()
-        self.wfile.write(b"Bot is running")
+
+    def do_HEAD(self):
+        path = self.path.split("?", 1)[0].rstrip("/") or "/"
+        if path in ("/", "/health", "/healthz"):
+            self._send_health_response(include_body=False)
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def do_POST(self):
         if self.path != "/razorpay/webhook":
             self.send_response(404)
+            self.send_header("Content-Length", "0")
             self.end_headers()
             return
         try:
@@ -186,18 +212,22 @@ class _HealthHandler(BaseHTTPRequestHandler):
             if not verify_razorpay_webhook(raw_body, signature):
                 logger.warning("Rejected Razorpay webhook: invalid signature")
                 self.send_response(401)
+                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             payload = json.loads(raw_body.decode("utf-8"))
             if payload.get("event") == "payment_link.paid":
                 process_razorpay_webhook(payload)
+            body = b"OK"
             self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(b"OK")
+            self.wfile.write(body)
         except Exception as e:
-            logger.exception(f"Razorpay webhook error: {e}")
+            logger.exception("Razorpay webhook error: %s", e)
             self.send_response(500)
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
     def log_message(self, format, *args):
@@ -205,10 +235,21 @@ class _HealthHandler(BaseHTTPRequestHandler):
 
 
 def start_health_server(port: int):
-    server = HTTPServer(("0.0.0.0", port), _HealthHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    logger.info(f"HTTP server listening on port {port} — GET / and POST /razorpay/webhook")
+    """Start concurrent HTTP health/webhook server without blocking Telegram polling."""
+    server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
+    server.daemon_threads = True
+    server_thread = threading.Thread(
+        target=server.serve_forever,
+        name="render-health-server",
+        kwargs={"poll_interval": 0.5},
+        daemon=True,
+    )
+    server_thread.start()
+    logger.info(
+        "HTTP health server listening on 0.0.0.0:%s — GET /, /health, /healthz; POST /razorpay/webhook",
+        port,
+    )
+    return server
 
 
 # ==================== RESELLER MARKUP PRICING ENGINE ====================
@@ -2887,7 +2928,7 @@ Select a category:"""
 +===================================================+
 |  DEMON SMM BOT v12.0 - FORCE JOIN + ADMIN PANEL    |
 |  Status: RUNNING (polling)                         |
-|  Health check: http://0.0.0.0:{PORT}/  -> "Bot is running"
+|  Health check: /  /health  /healthz -> HTTP 200
 +===================================================+
         """)
         self.app.run_polling(allowed_updates=Update.ALL_TYPES)
