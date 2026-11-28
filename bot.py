@@ -352,9 +352,11 @@ class Store:
         self.settings = self.db.settings
         self.service_pricing = self.db.service_pricing
         self.admins = self.db.admins
+        self.balance_adjustments = self.db.balance_adjustments
 
     async def ensure_indexes(self):
         await self.users.create_index("_id")
+        await self.balance_adjustments.create_index("created_at")
         await self.pending.create_index("payment_link_id", unique=True, sparse=True)
         await self.pending.create_index("razorpay_payment_id", unique=True, sparse=True)
         await self.users.create_index("razorpay_payment_ids")
@@ -1390,9 +1392,14 @@ class SMMBot:
         else:
             text += f"\n{pe('ℹ️')} No completed payments found for this user."
 
+        rows = []
+        if self.is_owner(update):
+            rows.append([btn("Add Credit", f"adm_wallet_add_{uid}", emoji="➕", style="success"),
+                         btn("Deduct Balance", f"adm_wallet_deduct_{uid}", emoji="➖", style="danger")])
+        rows.append([btn("‹ Admin Panel", "adm_panel", emoji="🛡️")])
         await self.render(
             update, context, text=text,
-            reply_markup=InlineKeyboardMarkup(grid([btn("‹ Admin Panel", "adm_panel", emoji="🛡️")], cols=1))
+            reply_markup=InlineKeyboardMarkup(rows)
         )
 
     # ---- Admin: low balance alert threshold ----
@@ -1519,6 +1526,21 @@ class SMMBot:
         if data == "adm_userlookup":
             context.user_data['userlookup_step'] = True
             await self.render(update, context, text=f"{pe('👤')} Send the numeric Telegram User ID to look up.")
+            return
+
+        if data.startswith("adm_wallet_add_") or data.startswith("adm_wallet_deduct_"):
+            if not self.is_owner(update):
+                await query.answer("Only the owner can adjust user balances.", show_alert=True)
+                return
+            action, raw_uid = data.rsplit("_", 1)
+            try:
+                target_uid = int(raw_uid)
+            except ValueError:
+                await query.answer("Invalid user ID.", show_alert=True)
+                return
+            context.user_data['wallet_adjustment'] = {"user_id": target_uid, "action": "add" if data.startswith("adm_wallet_add_") else "deduct"}
+            label = "credit" if context.user_data['wallet_adjustment']['action'] == "add" else "deduct"
+            await self.render(update, context, text=f"{pe('💰')} Enter amount to {label} for user <code>{target_uid}</code> (₹). Send <code>0</code> to cancel.")
             return
 
         if data == "adm_lowbal":
@@ -2501,6 +2523,47 @@ Select a category:"""
             await self.store.set_service_markup(sid, pct)
             await self.render(update, context, text=f"{pe('✅')} Service <code>{html.escape(str(sid))}</code> now uses +{pct:g}% markup.")
             await self.render_service_pricing(update, context)
+            return
+
+        # ---- Owner: manually adjust a user's wallet balance ----
+        adjustment = context.user_data.get('wallet_adjustment')
+        if adjustment:
+            if not self.is_owner(update):
+                context.user_data.pop('wallet_adjustment', None)
+                return
+            try:
+                amount = round(float(user_input.replace(",", "").replace("₹", "").strip()), 2)
+            except ValueError:
+                await self.render(update, context, text=f"{pe('ℹ️')} Enter a valid amount, e.g. <code>100</code>. Send <code>0</code> to cancel.")
+                return
+            if amount == 0:
+                context.user_data.pop('wallet_adjustment', None)
+                await self.render(update, context, text=f"{pe('ℹ️')} Balance adjustment cancelled.")
+                return
+            if amount < 0 or amount > 10000000:
+                await self.render(update, context, text=f"{pe('ℹ️')} Amount must be between ₹0.01 and ₹10,000,000.")
+                return
+            uid = int(adjustment['user_id'])
+            action = adjustment['action']
+            context.user_data.pop('wallet_adjustment', None)
+            if action == 'add':
+                new_balance = await self.store.add_balance(uid, amount)
+            else:
+                ok = await self.store.deduct_balance(uid, amount)
+                if not ok:
+                    current = await self.store.get_balance(uid)
+                    await self.render(update, context, text=f"{pe('ℹ️')} Cannot deduct ₹{amount:.2f}. User balance is only ₹{current:.2f}.")
+                    await self.render_user_lookup(update, context, uid)
+                    return
+                new_balance = await self.store.get_balance(uid)
+            await self.store.log_balance_adjustment(uid, update.effective_user.id, action, amount, new_balance)
+            verb = "added to" if action == 'add' else "deducted from"
+            await self.render(update, context, text=f"{pe('✅')} ₹{amount:.2f} {verb} user <code>{uid}</code>.\nNew balance: <b>₹{new_balance:.2f}</b>")
+            try:
+                await context.bot.send_message(chat_id=uid, text=f"{pe('💰')} Wallet update\n\n₹{amount:.2f} {'has been added to' if action == 'add' else 'has been deducted from'} your wallet.\nNew balance: ₹{new_balance:.2f}")
+            except Exception as exc:
+                logger.info("Could not notify user %s about manual wallet adjustment: %s", uid, exc)
+            await self.render_user_lookup(update, context, uid)
             return
 
         # ---- Admin: user lookup ----
