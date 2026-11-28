@@ -8,6 +8,8 @@ import asyncio
 import html
 import re
 import random
+import ipaddress
+from urllib.parse import urlsplit
 import logging
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -533,6 +535,40 @@ class Store:
     async def list_admins(self):
         return [doc async for doc in self.admins.find({})]
 
+def normalize_target_url(raw_url: str):
+    """Normalize a user-supplied target URL and reject malformed/non-web URLs."""
+    value = (raw_url or "").strip()
+    if not value:
+        return None, "URL cannot be empty. Please send the target link again."
+    if len(value) > 2048:
+        return None, "This URL is too long. Please send a shorter target URL."
+    if any(ch.isspace() for ch in value):
+        return None, "URL contains spaces or line breaks. Please send one complete URL."
+    if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", value):
+        value = "https://" + value
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme.lower() not in ("http", "https"):
+            return None, "Only HTTP/HTTPS links are supported. Please enter a normal website or post URL."
+        if not parsed.hostname or not parsed.netloc:
+            return None, "That does not look like a complete URL. Please check and enter it again."
+        if parsed.username or parsed.password:
+            return None, "URLs containing login credentials are not accepted. Please send the public target link."
+        host = parsed.hostname.rstrip(".").lower()
+        try:
+            ipaddress.ip_address(host)
+            valid_host = True
+        except ValueError:
+            valid_host = bool(re.fullmatch(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", host))
+        if not valid_host:
+            return None, "Please enter a valid public domain, for example <code>https://instagram.com/username</code>."
+        # Keep path, query, and fragment exactly as entered; only normalize scheme/host casing.
+        normalized = value
+        return normalized, None
+    except (ValueError, TypeError):
+        return None, "Could not read that URL. Please enter it again."
+
+
 # ==================== MAIN BOT ====================
 class SMMBot:
     def __init__(self, token, api_key):
@@ -591,6 +627,8 @@ class SMMBot:
         self.app.add_handler(CallbackQueryHandler(self.payment_callback, pattern="^payamt_"))
         self.app.add_handler(CallbackQueryHandler(self.order_confirm_callback, pattern="^ordconfirm$"))
         self.app.add_handler(CallbackQueryHandler(self.order_cancel_callback, pattern="^ordcancel$"))
+        self.app.add_handler(CallbackQueryHandler(self.order_url_confirm_callback, pattern="^urlconfirm$"))
+        self.app.add_handler(CallbackQueryHandler(self.order_url_reenter_callback, pattern="^urlreenter$"))
 
         # Admin-only: catches media (photo/video/document/animation/audio/voice)
         # sent while a broadcast is pending. The is_admin() check happens inside
@@ -2158,6 +2196,7 @@ Select a category:"""
             "order_step",
             "order_service",
             "order_link",
+            "order_url_candidate",
             "order_confirm",
         ):
             context.user_data.pop(key, None)
@@ -2206,8 +2245,42 @@ Select a category:"""
                 )
 
     async def order_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        context.user_data.pop('order_url_candidate', None)
+        context.user_data.pop('order_link', None)
+        context.user_data.pop('order_confirm', None)
         context.user_data['order_step'] = 'service_id'
         await self.render(update, context, text=f"{pe('📦')} <b>New Order</b>\n\nEnter Service ID (use /services to find):")
+
+    async def order_url_confirm_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        query = update.callback_query
+        candidate = context.user_data.get("order_url_candidate")
+        if context.user_data.get("order_step") != "link_confirm" or not candidate:
+            await query.answer("No URL is waiting for confirmation. Please enter it again.", show_alert=True)
+            return
+        await query.answer()
+        normalized_url, error = normalize_target_url(candidate)
+        if error:
+            context.user_data["order_step"] = "link"
+            context.user_data.pop("order_url_candidate", None)
+            await self.render(update, context, text=f"{pe('ℹ️')} URL needs to be entered again. Please send a valid URL.")
+            return
+        context.user_data["order_link"] = normalized_url
+        context.user_data.pop("order_url_candidate", None)
+        context.user_data["order_step"] = "quantity"
+        await self.render(update, context, text=(f"{pe('✅')} <b>Target URL Confirmed</b>\n\n"
+            f"{pe('📦')} Now enter the quantity you want to order:"))
+
+    async def order_url_reenter_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        query = update.callback_query
+        await query.answer()
+        if context.user_data.get("order_step") != "link_confirm":
+            await self.render(update, context, text=f"{pe('ℹ️')} No URL is waiting to be edited. Start again with /order.")
+            return
+        context.user_data.pop("order_url_candidate", None)
+        context.user_data["order_step"] = "link"
+        await self.render(update, context, text=(f"{pe('📝')} <b>Enter Target URL Again</b>\n\n"
+            f"Send the correct profile, post, page, or target URL.\n"
+            f"You can repeat this until the link is correct."))
 
     async def order_confirm_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         query = update.callback_query
@@ -2448,9 +2521,49 @@ Select a category:"""
             return
 
         if context.user_data.get('order_step') == 'link':
-            context.user_data['order_link'] = user_input
-            context.user_data['order_step'] = 'quantity'
-            await self.render(update, context, text=f"{pe('📦')} Enter the Quantity:")
+            normalized_url, url_error = normalize_target_url(user_input)
+            if url_error:
+                await self.render(
+                    update, context,
+                    text=(f"{pe('ℹ️')} <b>Invalid Target URL</b>\n\n{url_error}\n\n"
+                          f"{pe('🔗')} Send the correct URL to continue.")
+                )
+                return
+
+            context.user_data['order_url_candidate'] = normalized_url
+            context.user_data['order_step'] = 'link_confirm'
+            safe_url = html.escape(normalized_url, quote=True)
+            keyboard = InlineKeyboardMarkup(grid([
+                btn("Confirm URL", "urlconfirm", emoji="✅", style="success"),
+                btn("Re-enter URL", "urlreenter", emoji="📝", style="primary"),
+            ], cols=2))
+            await self.render(
+                update, context,
+                text=(f"{pe('🔎')} <b>Review Target URL</b>\n\n"
+                      f"{pe('🔗')} <b>Submitted link:</b>\n<a href=\"{safe_url}\">{safe_url}</a>\n\n"
+                      f"{pe('ℹ️')} Please check that this is the correct profile, post, page, or target.\n"
+                      f"You can confirm it or enter a different URL. The order will not proceed until you confirm."),
+                reply_markup=keyboard
+            )
+            return
+
+        if context.user_data.get('order_step') == 'link_confirm':
+            # A fresh text message while the confirmation screen is active is treated
+            # as a replacement URL, so users can correct it without using a button.
+            normalized_url, url_error = normalize_target_url(user_input)
+            if url_error:
+                await self.render(update, context, text=f"{pe('ℹ️')} <b>Invalid Target URL</b>\n\n{url_error}\n\nSend the corrected URL:")
+                context.user_data['order_step'] = 'link'
+                return
+            context.user_data['order_url_candidate'] = normalized_url
+            safe_url = html.escape(normalized_url, quote=True)
+            keyboard = InlineKeyboardMarkup(grid([
+                btn("Confirm URL", "urlconfirm", emoji="✅", style="success"),
+                btn("Re-enter URL", "urlreenter", emoji="📝", style="primary"),
+            ], cols=2))
+            await self.render(update, context, text=(f"{pe('🔎')} <b>Review Updated URL</b>\n\n"
+                f"{pe('🔗')} <a href=\"{safe_url}\">{safe_url}</a>\n\n"
+                f"Check the link, then confirm or change it again."), reply_markup=keyboard)
             return
 
         if context.user_data.get('order_step') == 'quantity':
